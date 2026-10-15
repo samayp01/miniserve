@@ -24,13 +24,22 @@ def load_scheduler():
     return PriorityScheduler(float(weight)) if weight is not None else FifoScheduler()
 
 
+SETTINGS = (
+    ("MINISERVE_MAX_BATCH", "max_batch", int),
+    ("MINISERVE_KV_BLOCKS", "num_blocks", int),
+    ("MINISERVE_SWAP_MIN_TOKENS", "swap_min_tokens", int),
+    ("MINISERVE_ENCODE_CACHE_MB", "encode_cache_mb", int),
+    ("MINISERVE_MAX_WAITING", "max_waiting", int),
+    ("MINISERVE_MAX_PREPARING", "max_preparing", int),
+    ("MINISERVE_MAX_QUEUE_WAIT", "max_wait", float),
+)
+
+
 def engine_settings():
     settings = {"scheduler": load_scheduler()}
-    for name, key in (("MINISERVE_MAX_BATCH", "max_batch"), ("MINISERVE_KV_BLOCKS", "num_blocks"),
-                      ("MINISERVE_SWAP_MIN_TOKENS", "swap_min_tokens"), ("MINISERVE_ENCODE_CACHE_MB", "encode_cache_mb"),
-                      ("MINISERVE_MAX_WAITING", "max_waiting"), ("MINISERVE_MAX_PREPARING", "max_preparing")):
+    for name, key, kind in SETTINGS:
         if name in os.environ:
-            settings[key] = int(os.environ[name])
+            settings[key] = kind(os.environ[name])
     return settings
 
 

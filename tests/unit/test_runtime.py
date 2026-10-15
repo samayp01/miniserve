@@ -1,9 +1,11 @@
 import asyncio
 
+import numpy as np
 import pytest
 
 from tests.llama import llama, tokenizer
-from src.engine.request import Request
+from src.engine.request import Media, Request
+from tests.unit.fakes import FakeAdapter
 from src.api.runtime import GenerationError, MiniserveRuntime, ServerBusy, StreamDetokenizer, _stats
 
 PARTY = [9468, 236, 231]
@@ -215,3 +217,26 @@ def test_preparing_slot_limits_concurrent_prepares():
             runtime.check_capacity()
     runtime.check_capacity()
     assert runtime.preparing == 0
+
+
+def test_expired_request_ends_its_stream_with_an_error():
+    async def go():
+        runtime = MiniserveRuntime(llama, num_blocks=64, max_wait=1.0)
+        async with runtime.running():
+            stream = runtime.submit("Hi", max_tokens=4)
+            stream.request.arrival_time -= 5
+            return [delta async for delta in stream]
+
+    with pytest.raises(GenerationError, match="timed out"):
+        asyncio.run(go())
+
+
+def test_closing_a_stream_cancels_its_pending_frame():
+    runtime = MiniserveRuntime(FakeAdapter(), num_blocks=64)
+    stream = runtime.open_stream(fps=10)
+    item = Media(positions=[0, 1], data=np.zeros((1, 1)), key="frame")
+    assert stream.admit(0.0) is None
+    runtime.ingest(stream, "frame", [item])
+    assert list(runtime.engine.prefetch) == [item]
+    runtime.close_stream(stream.id)
+    assert not runtime.engine.prefetch

@@ -441,3 +441,33 @@ def test_prefetch_media_returns_only_what_it_queued():
     engine.encode_cache.put("a", mx.zeros((34, 1)))
     fresh = _keyed_media("b")
     assert engine.prefetch_media([_keyed_media("a"), fresh]) == [fresh]
+
+
+def test_requests_waiting_too_long_expire_with_a_reason():
+    engine = _engine(num_blocks=64, max_batch=1, max_wait=1.0)
+    running, stale, fresh = (Request(list(range(10)), max_output_tokens=4) for _ in range(3))
+    for req in (running, stale, fresh):
+        engine.add_request(req)
+    stale.arrival_time -= 5
+    engine.step()
+    assert stale not in engine.waiting and "timed out" in stale.error
+    assert engine.expired == 1 and list(engine.waiting) == [fresh]
+
+
+def test_admitted_requests_never_expire():
+    engine = _engine(num_blocks=64, max_wait=1.0)
+    req = Request(list(range(10)), max_output_tokens=4)
+    engine.add_request(req)
+    engine.step()
+    req.arrival_time -= 5
+    with time_limit(60):
+        engine.run()
+    assert req.done and req.error is None and engine.expired == 0
+
+
+def test_cancel_prefetch_removes_only_that_item():
+    engine = _engine(num_blocks=64)
+    a, b = _keyed_media("a"), _keyed_media("b")
+    engine.prefetch_media([a, b])
+    engine.cancel_prefetch(a)
+    assert list(engine.prefetch) == [b]

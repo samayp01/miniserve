@@ -12,12 +12,14 @@ from src.engine.encode_cache import EncodeCache
 from src.engine.scheduler import FifoScheduler
 
 class Engine:
-    def __init__(self, pools, adapter, max_batch=32, static=False, chunk_size=512, encode_budget=4, encode_cache_mb=1024, scheduler=None, swap_min_tokens=None):
+    def __init__(self, pools, adapter, max_batch=32, static=False, chunk_size=512, encode_budget=4, encode_cache_mb=1024, scheduler=None, swap_min_tokens=None, max_wait=None):
         self.adapter = adapter
         self.scheduler = scheduler or FifoScheduler()
         self.swap_min_tokens = swap_min_tokens
         self.swap = SwapStore() if swap_min_tokens is not None else None
         self.swaps = 0
+        self.max_wait = max_wait
+        self.expired = 0
         self.prefetch = deque()
         self.encode_budget = encode_budget
         self.encode_cache = EncodeCache(encode_cache_mb * 2**20)
@@ -36,6 +38,12 @@ class Engine:
     @property
     def busy(self):
         return bool(self.waiting or self.running or self.prefetch)
+
+    def cancel_prefetch(self, item):
+        if item in self.prefetch:
+            self.prefetch.remove(item)
+            if item.key is not None and item.encoded and not item.ready and self._needed(item.key):
+                self.partial[item.key] = (item.embeds, item.encoded)
 
     def prefetch_media(self, items):
         queued = []
@@ -175,7 +183,17 @@ class Engine:
                 self.encode_cache.put(item.key, item.embeds)
         return budget
 
+    def _expire(self):
+        if self.max_wait is None:
+            return
+        now = time.time()
+        for req in [r for r in self.waiting if r.admitted_time is None and now - r.arrival_time > self.max_wait]:
+            self.abort(req)
+            req.error = f"timed out after waiting {self.max_wait:g}s for a slot"
+            self.expired += 1
+
     def step(self):
+        self._expire()
         if not (self.static and self.running):
             free = self._free_blocks()
             for req in self.scheduler.order(self.waiting, self):

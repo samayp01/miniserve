@@ -46,6 +46,7 @@ class Request:
         self.prefilled = False
         self.prefill_pos = 0
         self.swapped = False
+        self.error = None
 
     @property
     def media_ready(self):

@@ -151,7 +151,10 @@ class MiniserveRuntime:
         return stream
 
     def close_stream(self, stream_id):
-        return self.media_streams.pop(stream_id, None)
+        stream = self.media_streams.pop(stream_id, None)
+        if stream is not None and stream.pending is not None and not stream.pending.ready:
+            self.engine.cancel_prefetch(stream.pending)
+        return stream
 
     def ingest(self, stream, frame, items):
         stream.keep(frame, items[0].key, self.engine.prefetch_media(items))
@@ -200,6 +203,7 @@ class MiniserveRuntime:
             "frames_dropped": sum(s.dropped for s in self.media_streams.values()),
             "stream_fps": round(sum(s.fps for s in self.media_streams.values()) / len(self.media_streams), 2) if self.media_streams else None,
             "rejected": self.rejected,
+            "expired": self.engine.expired,
             "preparing": self.preparing,
         }
 
@@ -209,6 +213,9 @@ class MiniserveRuntime:
             self.engine.abort(stream.request)
 
     def _settle(self, stream):
+        if stream.request.error is not None:
+            stream.fail(GenerationError(stream.request.error))
+            return True
         try:
             return stream.advance()
         except Exception as error:
