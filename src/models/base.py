@@ -4,6 +4,11 @@ import mlx.core as mx
 
 from src.engine.request import Media
 
+
+def materialize(model):
+    mx.eval([v for m in model.modules() for v in m.values() if isinstance(v, mx.array)])
+
+
 class ModelAdapter(ABC):
     eos_token: int
 

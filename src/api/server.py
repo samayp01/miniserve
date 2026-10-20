@@ -6,7 +6,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from PIL import Image, UnidentifiedImageError
@@ -90,10 +90,13 @@ def _decode_image(raw):
 DECODERS = {"image": _decode_image, "frame": _decode_image}
 
 
+def _decode(kind, raw):
+    decode = DECODERS.get(kind)
+    return {"type": kind, "data": decode(raw) if decode else raw}
+
+
 def decode_media(item):
-    raw = base64.b64decode(item.data)
-    decode = DECODERS.get(item.type)
-    return {"type": item.type, "data": decode(raw) if decode else raw}
+    return _decode(item.type, base64.b64decode(item.data))
 
 
 def _sse(payload):
@@ -146,9 +149,28 @@ def _media_stream(stream_id):
     return stream
 
 
-def _prepare_frame(data):
-    frame = decode_media(MediaItem(type="frame", data=data))
+def _prepare_frame(raw):
+    frame = _decode("frame", raw)
     return frame["data"], runtime.adapter.prepare("", [frame])[1]
+
+
+def _fill_missing(missing, frames):
+    for item in missing:
+        item.data = runtime.adapter.prepare("", [{"type": "frame", "data": frames[item.key]}])[1][0].data
+
+
+async def _take_frame(stream, read):
+    reason = stream.admit(time.time())
+    if reason:
+        return {"kept": False, "reason": reason}
+    try:
+        with runtime.preparing_slot():
+            frame, items = await asyncio.to_thread(_prepare_frame, await read())
+    except ServerBusy:
+        stream.reject(time.time())
+        raise
+    await runtime.ingest(stream, frame, items)
+    return {"kept": True}
 
 
 @app.post("/generate")
@@ -169,20 +191,60 @@ async def open_stream(body: StreamOptions):
 @app.post("/streams/{stream_id}/frames")
 async def add_frame(stream_id: str, request: Request):
     stream = _media_stream(stream_id)
-    reason = stream.admit(time.time())
-    if reason:
-        return {"kept": False, "reason": reason}
+
+    async def read():
+        return base64.b64decode((await _body(request, Frame)).data)
+
     try:
-        with runtime.preparing_slot():
-            body = await _body(request, Frame)
-            frame, items = await asyncio.to_thread(_prepare_frame, body.data)
+        return await _take_frame(stream, read)
     except ServerBusy as e:
-        stream.reject(time.time())
         raise _busy(e)
     except (ValueError, NotImplementedError) as e:
         raise HTTPException(status_code=400, detail=str(e))
-    runtime.ingest(stream, frame, items)
-    return {"kept": True}
+
+
+@app.websocket("/streams/{stream_id}/ws")
+async def stream_frames(socket: WebSocket, stream_id: str):
+    stream = runtime.media_streams.get(stream_id)
+    if stream is None:
+        await socket.close(code=4404)
+        return
+    await socket.accept()
+    latest, arrived = [], asyncio.Event()
+
+    async def receive():
+        while (message := await socket.receive())["type"] != "websocket.disconnect":
+            if message.get("bytes") is not None:
+                stream.skipped += len(latest)
+                latest[:] = [message["bytes"]]
+                arrived.set()
+
+    receiver = asyncio.create_task(receive())
+    try:
+        while runtime.media_streams.get(stream_id) is stream:
+            waiter = asyncio.create_task(arrived.wait())
+            await asyncio.wait({receiver, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            waiter.cancel()
+            if receiver.done():
+                break
+            arrived.clear()
+            data = latest.pop()
+
+            async def read():
+                return data
+
+            try:
+                reply = await _take_frame(stream, read)
+            except ServerBusy as e:
+                reply = {"kept": False, "reason": str(e)}
+            except (ValueError, NotImplementedError) as e:
+                reply = {"error": str(e)}
+            await socket.send_json(reply)
+    except WebSocketDisconnect:
+        pass
+    finally:
+        receiver.cancel()
+        await asyncio.gather(receiver, return_exceptions=True)
 
 
 @app.post("/streams/{stream_id}/ask")
@@ -195,21 +257,21 @@ async def ask(stream_id: str, request: Request):
     except ServerBusy as e:
         raise _busy(e)
     body = await _body(request, Question)
-    media, keys, arrival = stream.media(), stream.keys(), time.time()
+    keys, frames, arrival = stream.keys(), {key: frame for frame, key in stream.frames}, time.time()
     try:
         with runtime.preparing_slot():
             ids, items = await asyncio.to_thread(runtime.adapter.layout, body.prompt, keys)
+            missing = runtime.attach_cached(items)
+            if missing:
+                runtime.ask_fallbacks += 1
+                runtime.frames_reprepared += len(missing)
+                await asyncio.to_thread(_fill_missing, missing, frames)
+        response = runtime.enqueue(ids, items, body.max_tokens, arrival)
     except ServerBusy as e:
         raise _busy(e)
     except NotImplementedError:
-        items = None
-    if items is not None and runtime.attach_cached(items):
-        try:
-            response = runtime.enqueue(ids, items, body.max_tokens, arrival)
-        except ServerBusy as e:
-            raise _busy(e)
-        return StreamingResponse(events(response, request.is_disconnected), media_type="text/event-stream")
-    return await _respond(body.prompt, body.max_tokens, lambda: media, request)
+        return await _respond(body.prompt, body.max_tokens, lambda: [{"type": "frame", "data": f} for f, _ in stream.frames], request)
+    return StreamingResponse(events(response, request.is_disconnected), media_type="text/event-stream")
 
 
 @app.delete("/streams/{stream_id}")

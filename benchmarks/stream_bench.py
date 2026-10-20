@@ -13,7 +13,7 @@ RESULTS = Path(__file__).parent / "results" / "stream"
 WATCH = ("active_mb", "peak_rss_mb", "encode_cache_mb", "prefetch_backlog", "waiting", "running")
 
 
-def render(stream, index, size=512):
+def render_bytes(stream, index, size=512):
     image = Image.new("RGB", (size, size), ((40 * stream) % 200 + 20, 60, 160))
     x = (index * 7) % (size - 120)
     draw = ImageDraw.Draw(image)
@@ -21,7 +21,11 @@ def render(stream, index, size=512):
     draw.text((10, 10), f"{stream}-{index}", fill=(255, 255, 255))
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
-    return base64.b64encode(buffer.getvalue()).decode()
+    return buffer.getvalue()
+
+
+def render(stream, index, size=512):
+    return base64.b64encode(render_bytes(stream, index, size)).decode()
 
 
 async def camera(client, stream_id, stream, args, stop):
@@ -56,10 +60,14 @@ async def asker(client, stream_id, args, stop, asks, t0):
 
 async def sampler(client, stop, samples, t0, warmup):
     while not stop.is_set():
-        snapshot = (await client.get("/metrics")).json()
-        snapshot["t"] = round(time.perf_counter() - t0, 2)
-        if snapshot["t"] >= warmup:
-            samples.append(snapshot)
+        try:
+            snapshot = (await client.get("/metrics")).json()
+        except httpx.HTTPError:
+            snapshot = None
+        if snapshot is not None:
+            snapshot["t"] = round(time.perf_counter() - t0, 2)
+            if snapshot["t"] >= warmup:
+                samples.append(snapshot)
         await asyncio.sleep(0.5)
 
 

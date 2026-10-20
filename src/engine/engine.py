@@ -55,7 +55,7 @@ class Engine:
             queued.append(item)
         return queued
 
-    def add_request(self, req):
+    def check(self, req):
         if req.max_output_tokens < 1:
             raise ValueError(f"max_output_tokens must be at least 1, got {req.max_output_tokens}")
         needed = self._max_blocks_for(req)
@@ -64,6 +64,9 @@ class Engine:
                 f"request needs up to {needed} blocks ({len(req.prompt_tokens)} prompt "
                 f"+ {req.max_output_tokens} output tokens) but the pool holds {self.capacity}"
             )
+
+    def add_request(self, req):
+        self.check(req)
         for item in req.media:
             if item.key is not None and item.data is not None:
                 item.data = self.media_data.setdefault(item.key, item.data)

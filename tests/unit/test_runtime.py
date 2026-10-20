@@ -1,4 +1,6 @@
 import asyncio
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -189,7 +191,8 @@ def test_metrics_reports_engine_state():
     assert metrics["active_mb"] > 0
     assert metrics["scheduler"] == "fifo"
     assert metrics["max_batch"] == 32 and metrics["swap_min_tokens"] is None
-    assert metrics["peak_rss_mb"] > 0
+    assert metrics["peak_rss_mb"] >= metrics["rss_mb"] > 0
+    assert metrics["ask_fallbacks"] == metrics["frames_reprepared"] == 0
 
 
 def test_stats_split_ttft_into_queue_and_prefill():
@@ -223,8 +226,7 @@ def test_expired_request_ends_its_stream_with_an_error():
     async def go():
         runtime = MiniserveRuntime(llama, num_blocks=64, max_wait=1.0)
         async with runtime.running():
-            stream = runtime.submit("Hi", max_tokens=4)
-            stream.request.arrival_time -= 5
+            stream = runtime.enqueue(llama.prepare("Hi")[0], [], 4, time.time() - 5)
             return [delta async for delta in stream]
 
     with pytest.raises(GenerationError, match="timed out"):
@@ -236,7 +238,27 @@ def test_closing_a_stream_cancels_its_pending_frame():
     stream = runtime.open_stream(fps=10)
     item = Media(positions=[0, 1], data=np.zeros((1, 1)), key="frame")
     assert stream.admit(0.0) is None
-    runtime.ingest(stream, "frame", [item])
+    asyncio.run(runtime.ingest(stream, "frame", [item]))
     assert list(runtime.engine.prefetch) == [item]
     runtime.close_stream(stream.id)
     assert not runtime.engine.prefetch
+
+
+def test_engine_steps_on_its_own_thread():
+    async def go():
+        runtime = _runtime()
+        threads, real_step = set(), runtime.engine.step
+
+        def step():
+            threads.add(threading.current_thread().name)
+            return real_step()
+
+        runtime.engine.step = step
+        async with runtime.running():
+            text = "".join([delta async for delta in runtime.submit("Hi", max_tokens=4)])
+        return runtime, threads, text
+
+    runtime, threads, text = _bounded(go())
+    assert threads == {"engine"} and text.strip()
+    assert not runtime.engine.waiting and not runtime.engine.running
+

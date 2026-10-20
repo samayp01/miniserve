@@ -1,10 +1,16 @@
 import asyncio
+import base64
+import io
+import json
+import time
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+import src.api.server as server
 from src.api.runtime import MiniserveRuntime
 from src.cache.paged_cache import make_block_pools
 from src.engine.engine import Engine
@@ -131,7 +137,7 @@ def test_stream_window_answers_from_prefetched_frames():
             for i, x in enumerate((0, 100, 200)):
                 assert stream.admit(float(i)) is None
                 frame = _frame(x)
-                runtime.ingest(stream, frame, vlm.prepare("", [{"type": "frame", "data": frame}])[1])
+                await runtime.ingest(stream, frame, vlm.prepare("", [{"type": "frame", "data": frame}])[1])
                 while stream.pending is not None and not stream.pending.ready:
                     await asyncio.sleep(0.01)
             response = runtime.submit("What color is the circle?", 20, stream.media())
@@ -152,14 +158,14 @@ def test_layout_matches_prepare_without_any_pixels():
     assert all(i.pieces == 1 and i.data is None for i in layout_items)
 
 
-def test_attach_cached_needs_every_frame_in_the_cache():
+def test_attach_cached_returns_the_frames_it_could_not_find():
     runtime = MiniserveRuntime(vlm, num_blocks=64)
     _, items = vlm.layout("Hi", ["a", "b"])
     runtime.engine.encode_cache.put("a", mx.zeros((64, 4)))
-    assert not runtime.attach_cached(items)
-    assert not any(i.ready for i in items)
+    assert runtime.attach_cached(items) == [items[1]]
+    assert items[0].ready and items[0].hit and not items[1].ready
     runtime.engine.encode_cache.put("b", mx.zeros((64, 4)))
-    assert runtime.attach_cached(items)
+    assert runtime.attach_cached(items) == []
     assert all(i.ready and i.hit for i in items)
 
 
@@ -171,11 +177,11 @@ def test_question_over_cached_frames_holds_no_pixels():
             for i, x in enumerate((0, 100, 200)):
                 assert stream.admit(float(i)) is None
                 frame = _frame(x)
-                runtime.ingest(stream, frame, vlm.prepare("", [{"type": "frame", "data": frame}])[1])
+                await runtime.ingest(stream, frame, vlm.prepare("", [{"type": "frame", "data": frame}])[1])
                 while stream.pending is not None and not stream.pending.ready:
                     await asyncio.sleep(0.01)
             ids, items = vlm.layout("What color is the circle?", stream.keys())
-            assert runtime.attach_cached(items)
+            assert runtime.attach_cached(items) == []
             response = runtime.enqueue(ids, items, 20)
             text = "".join([delta async for delta in response]).lower()
             return text, response.request
@@ -183,3 +189,32 @@ def test_question_over_cached_frames_holds_no_pixels():
     text, req = asyncio.run(go())
     assert "red" in text
     assert all(item.data is None and item.hit for item in req.media)
+
+
+def _png(image):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_question_reprepares_only_the_frame_missing_from_the_cache(monkeypatch):
+    runtime = MiniserveRuntime(vlm, num_blocks=256)
+    monkeypatch.setattr(server, "runtime", runtime)
+    with TestClient(server.app) as client:
+        stream_id = client.post("/streams", json={"fps": 100, "window": 3}).json()["stream_id"]
+        stream = runtime.media_streams[stream_id]
+        for x in (0, 100, 200):
+            time.sleep(0.02)
+            assert client.post(f"/streams/{stream_id}/frames", json={"data": _png(_frame(x))}).json() == {"kept": True}
+            while stream.pending is not None and not stream.pending.ready:
+                time.sleep(0.01)
+        missing = stream.keys()[1]
+        runtime.engine.encode_cache.entries.pop(missing)
+        body = {"prompt": "What color is the circle?", "max_tokens": 20}
+        with client.stream("POST", f"/streams/{stream_id}/ask", json=body) as response:
+            events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
+    text = "".join(e.get("delta", "") for e in events).lower()
+    assert "red" in text
+    assert events[-1]["media"] == 3 and events[-1]["media_hits"] == 2
+    assert runtime.ask_fallbacks == 1 and runtime.frames_reprepared == 1
+    assert missing in runtime.engine.encode_cache.entries

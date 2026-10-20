@@ -9,7 +9,7 @@ from transformers.models.idefics3 import Idefics3Processor
 from transformers.models.idefics3.image_processing_pil_idefics3 import Idefics3ImageProcessorPil
 
 from src.engine.request import Media
-from src.models.base import ModelAdapter
+from src.models.base import ModelAdapter, materialize
 
 VLM_NAME = "HuggingFaceTB/SmolVLM-500M-Instruct"
 
@@ -29,6 +29,7 @@ def load_vlm(name=VLM_NAME):
 class SmolVLMAdapter(ModelAdapter):
     def __init__(self, name=VLM_NAME):
         self.model, self.processor = load_vlm(name)
+        materialize(self.model)
         self.tokenizer = self.processor.tokenizer
         self.image_token = self.model.config.image_token_index
         self.global_token = self.tokenizer.convert_tokens_to_ids("<global-img>")

@@ -1,7 +1,7 @@
 import mlx.core as mx
 from mlx_lm import load
 
-from src.models.base import ModelAdapter
+from src.models.base import ModelAdapter, materialize
 
 LLAMA_NAME = "mlx-community/Llama-3.2-1B-Instruct-4bit"
 
@@ -9,6 +9,7 @@ LLAMA_NAME = "mlx-community/Llama-3.2-1B-Instruct-4bit"
 class LlamaAdapter(ModelAdapter):
     def __init__(self, name=LLAMA_NAME):
         self.model, self.tokenizer = load(name)
+        materialize(self.model)
         self.eos_token = self.tokenizer.eos_token_id
 
     @property
