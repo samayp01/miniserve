@@ -3,6 +3,23 @@
 - mlx-lm version: 0.31.3
 
 
+### v0.7.0 Backpressure and Stream Intake on SmolVLM-500M
+
+```
+  16 streams, 30 fps cameras sampled at 10 fps, 256 px frames, 30-frame window, a question every 5 s per stream
+                                  HTTP per frame   WebSocket   WebSocket, 60 s   + re-prepare only missing
+  frames sent / s (target 480)          221            480            480                 480
+  frame send p50 / p99              17.3 / 42.6 s    0 / 0 ms       0 / 0 ms            0 / 0 ms
+  frames kept / dropped per s        21.0 / 0.1     19.8 / 1.7     16.1 / 16.7          23.1 / 1.7
+  question ttft p50                    13.1 s          1.7 s          2.4 s               2.8 s
+  questions re-preparing frames          -              -           40 (30 each)         14 (1 each)
+  server peak RSS                     1598 MB        2930 MB        4358 MB             1846 MB
+  failed connections                      0              0              0                   0
+```
+
+Sending each stream's frames over one WebSocket that keeps only the newest unprocessed frame, with the engine stepping on its own thread, let all 16 cameras send at full rate and cut question TTFT from 13s to under 3s, while the engine's own ceiling stayed near 20-23 kept frames/s and streams lowered their sample rate to match. The remaining memory spikes came from questions re-preparing their whole 30-frame window after one frame was evicted from the encode cache. Re-preparing only the missing frames cut peak RSS from 4.4 to 1.8 GB and dropped frames from 16.7 to 1.7 per second.
+
+
 ### v0.6.0 Streaming Video on SmolVLM-500M
 
 ```
